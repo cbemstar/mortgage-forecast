@@ -9,6 +9,8 @@ export type LoanTranche = {
   annualRatePercent: number
   /** Scheduled payment in dollars at the chosen payment frequency */
   payment: number
+  /** Lowest required payment shown by the lender; falls back to payment when unknown */
+  minimumPayment?: number
   /** When the fixed rate ends (inclusive of that week). Omit for variable-only tranches */
   fixedUntil?: string | null
   /** Rate after fixed period ends; falls back to global floating rate if omitted */

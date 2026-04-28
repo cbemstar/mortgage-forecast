@@ -60,6 +60,33 @@ function cloneAccounts(t: LoanTranche[]): LoanTranche[] {
   return t.map((x) => ({ ...x }))
 }
 
+function withMinimumPayments(accounts: LoanTranche[]): LoanTranche[] {
+  return accounts.map((account) => ({
+    ...account,
+    payment: account.minimumPayment ?? account.payment,
+  }))
+}
+
+function withRepaymentChange(accounts: LoanTranche[], repaymentChange: number): LoanTranche[] {
+  if (repaymentChange >= 0) return cloneAccounts(accounts)
+
+  const reductionNeeded = Math.abs(repaymentChange)
+  const reducible = accounts.map((account) =>
+    Math.max(0, account.payment - (account.minimumPayment ?? account.payment)),
+  )
+  const totalReducible = reducible.reduce((sum, amount) => sum + amount, 0)
+  if (totalReducible <= 0) return cloneAccounts(accounts)
+
+  return accounts.map((account, index) => {
+    const share = reducible[index] / totalReducible
+    const reduction = Math.min(reducible[index], reductionNeeded * share)
+    return {
+      ...account,
+      payment: Math.max(account.minimumPayment ?? account.payment, account.payment - reduction),
+    }
+  })
+}
+
 function parseStartDate(iso: string): Date {
   const [y, m, d] = iso.split('-').map(Number)
   return new Date(y, m - 1, d)
@@ -75,6 +102,21 @@ function addProjectionDuration(start: Date, years: number, months: number, days:
 
 function daysBetween(from: Date, to: Date): number {
   return Math.round((to.getTime() - from.getTime()) / MS_PER_DAY)
+}
+
+function weeklyToSelectedFrequency(amount: number, frequency: PaymentFrequency): number {
+  switch (frequency) {
+    case 'weekly':
+      return amount
+    case 'fortnightly':
+      return amount * 2
+    case 'monthly':
+      return (amount * 52) / 12
+    default: {
+      const _exhaustive: never = frequency
+      return _exhaustive
+    }
+  }
 }
 
 function findCalibrationPayment(params: {
@@ -155,6 +197,29 @@ export default function App() {
     [accounts, floatingRate, frequency, maxYears, nzhlTargetDate, projectionStartDate],
   )
 
+  const weeklyScheduled = useMemo(() => {
+    return accounts.reduce((s, t) => s + paymentPerWeek(t.payment, frequency), 0)
+  }, [accounts, frequency])
+
+  const weeklyMinimum = useMemo(() => {
+    return accounts.reduce(
+      (s, t) => s + paymentPerWeek(t.minimumPayment ?? t.payment, frequency),
+      0,
+    )
+  }, [accounts, frequency])
+
+  const weeklyCashFreed = Math.max(0, weeklyScheduled - weeklyMinimum)
+  const monthlyCashFreed = (weeklyCashFreed * 52) / 12
+  const maxReductionForFrequency = weeklyToSelectedFrequency(weeklyCashFreed, frequency)
+  const repaymentChange = Math.max(-maxReductionForFrequency, extraPayment)
+  const scenarioAccounts = useMemo(
+    () => withRepaymentChange(accounts, repaymentChange),
+    [accounts, repaymentChange],
+  )
+  const projectedPaymentForFrequency =
+    weeklyToSelectedFrequency(weeklyScheduled, frequency) + repaymentChange
+  const minimumPaymentForFrequency = weeklyToSelectedFrequency(weeklyMinimum, frequency)
+
   const scheduledOnlyParams = useMemo(
     () => ({
       scenarioName: 'nzhl-matched',
@@ -173,25 +238,38 @@ export default function App() {
       scenarioName: 'extra',
       startDate: projectionStartDate,
       paymentFrequency: frequency,
-      extraPayment: calibrationTopUp + extraPayment,
+      extraPayment: calibrationTopUp + Math.max(0, repaymentChange),
       globalFloatingRatePercent: floatingRate,
-      tranches: cloneAccounts(accounts),
+      tranches: scenarioAccounts,
       maxYears,
     }),
-    [accounts, calibrationTopUp, extraPayment, floatingRate, frequency, maxYears, projectionStartDate],
+    [
+      calibrationTopUp,
+      floatingRate,
+      frequency,
+      maxYears,
+      projectionStartDate,
+      repaymentChange,
+      scenarioAccounts,
+    ],
+  )
+
+  const minimumParams = useMemo(
+    () => ({
+      scenarioName: 'minimum',
+      startDate: projectionStartDate,
+      paymentFrequency: frequency,
+      extraPayment: calibrationTopUp,
+      globalFloatingRatePercent: floatingRate,
+      tranches: withMinimumPayments(accounts),
+      maxYears,
+    }),
+    [accounts, calibrationTopUp, floatingRate, frequency, maxYears, projectionStartDate],
   )
 
   const scheduledOnly = useMemo(() => simulateMortgage(scheduledOnlyParams), [scheduledOnlyParams])
   const withExtra = useMemo(() => simulateMortgage(withExtraParams), [withExtraParams])
-
-  const weeklyScheduled = useMemo(() => {
-    return accounts.reduce((s, t) => s + paymentPerWeek(t.payment, frequency), 0)
-  }, [accounts, frequency])
-
-  const weeklyWithExtra = useMemo(
-    () => weeklyScheduled + paymentPerWeek(extraPayment, frequency),
-    [weeklyScheduled, frequency, extraPayment],
-  )
+  const minimumOnly = useMemo(() => simulateMortgage(minimumParams), [minimumParams])
 
   const netFromAccounts = useMemo(() => {
     return accounts.reduce((s, t) => s + t.balance, 0)
@@ -215,16 +293,29 @@ export default function App() {
   }, [scheduledOnly.snapshots, withExtra.snapshots])
 
   const interestDelta = withExtra.totalInterestPaid - scheduledOnly.totalInterestPaid
+  const minimumInterestDelta = minimumOnly.totalInterestPaid - scheduledOnly.totalInterestPaid
   const scheduledPayoffDays = scheduledOnly.debtFreeDate
     ? daysBetween(projectionStartDate, scheduledOnly.debtFreeDate)
+    : null
+  const minimumPayoffDays = minimumOnly.debtFreeDate
+    ? daysBetween(projectionStartDate, minimumOnly.debtFreeDate)
     : null
   const extraPayoffDays = withExtra.debtFreeDate
     ? daysBetween(projectionStartDate, withExtra.debtFreeDate)
     : null
-  const maxPayoffDays = Math.max(scheduledPayoffDays ?? 1, extraPayoffDays ?? 1, 1)
+  const maxPayoffDays = Math.max(
+    scheduledPayoffDays ?? 1,
+    minimumPayoffDays ?? 1,
+    extraPayoffDays ?? 1,
+    1,
+  )
   const payoffDaysSaved =
     scheduledPayoffDays !== null && extraPayoffDays !== null
       ? scheduledPayoffDays - extraPayoffDays
+      : null
+  const minimumDaysLater =
+    scheduledPayoffDays !== null && minimumPayoffDays !== null
+      ? minimumPayoffDays - scheduledPayoffDays
       : null
   const highlightRows = useMemo(() => {
     return chartRows
@@ -253,6 +344,7 @@ export default function App() {
         balance: 0,
         annualRatePercent: floatingRate,
         payment: 0,
+        minimumPayment: 0,
         fixedUntil: null,
         rateAfterFixedPercent: null,
       },
@@ -261,6 +353,11 @@ export default function App() {
 
   function removeAccount(id: string) {
     setAccounts((prev) => prev.filter((a) => a.id !== id))
+  }
+
+  function setRepaymentChange(value: number) {
+    const minAllowed = -maxReductionForFrequency
+    setExtraPayment(Math.max(minAllowed, value))
   }
 
   function resetToPortalData() {
@@ -278,7 +375,8 @@ export default function App() {
   const navLinks = [
     { href: '#dashboard', label: 'NZHL snapshot' },
     { href: '#how-it-works', label: 'How it works' },
-    { href: '#extra', label: 'Extra payment' },
+    { href: '#extra', label: 'Scenario builder' },
+    { href: '#minimum', label: 'Minimum payments' },
     { href: '#accounts', label: 'Loan accounts' },
     { href: '#results', label: 'Results' },
     { href: '#chart', label: 'Chart' },
@@ -331,9 +429,148 @@ export default function App() {
           </h1>
           <p className="mt-4 max-w-3xl text-pretty text-base leading-relaxed text-slate-600 dark:text-slate-300">
             This tool uses <strong className="font-semibold text-slate-800 dark:text-white">your loan splits and payment amounts</strong> from the screenshots you shared, then calibrates the model so the current projection matches NZHL’s{' '}
-            <strong className="font-semibold text-slate-800 dark:text-white">10 years, 8 months, 19 days</strong>. From there, add $10, $50, or any other amount to see how much sooner that countdown becomes.
+            <strong className="font-semibold text-slate-800 dark:text-white">10 years, 8 months, 19 days</strong>. From there, increase or reduce repayments and see the cash-flow and timing trade-off immediately.
           </p>
         </div>
+
+        <section
+          id="extra"
+          className="mb-8 scroll-mt-28 overflow-hidden rounded-3xl border border-indigo-200 bg-white shadow-xl shadow-indigo-900/5 dark:border-indigo-900 dark:bg-slate-900/80"
+        >
+          <div className="grid gap-0 lg:grid-cols-[1.1fr_0.9fr]">
+            <div className="bg-gradient-to-br from-indigo-600 via-indigo-600 to-slate-900 p-6 text-white sm:p-8">
+              <div className="mb-6 flex items-center gap-3">
+                <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-white/15">
+                  <Calculator className="h-6 w-6" aria-hidden />
+                </span>
+                <div>
+                  <p className="text-xs font-semibold uppercase tracking-wider text-indigo-100">
+                    Scenario builder
+                  </p>
+                  <h2 className="text-2xl font-bold tracking-tight">
+                    Change repayments and see the impact
+                  </h2>
+                </div>
+              </div>
+
+              <label className="block">
+                <span className="mb-2 block text-sm font-medium text-indigo-50">
+                  Repayment change ({frequency})
+                </span>
+                <div className="relative">
+                  <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-lg font-semibold text-white/55">
+                    $
+                  </span>
+                  <input
+                    type="number"
+                    step={10}
+                    min={-maxReductionForFrequency}
+                    value={repaymentChange}
+                    onChange={(e) => setRepaymentChange(Number(e.target.value) || 0)}
+                    className="w-full rounded-2xl border border-white/20 bg-white/10 px-10 py-4 text-3xl font-bold tabular-nums text-white shadow-inner outline-none transition placeholder:text-white/40 focus:border-white/60 focus:ring-4 focus:ring-white/15"
+                    aria-describedby="repayment-change-help"
+                  />
+                </div>
+              </label>
+
+              <input
+                type="range"
+                min={-maxReductionForFrequency}
+                max={Math.max(500, maxReductionForFrequency)}
+                step={10}
+                value={repaymentChange}
+                onChange={(e) => setRepaymentChange(Number(e.target.value))}
+                className="mt-5 w-full accent-emerald-300"
+                aria-label="Repayment change slider"
+              />
+
+              <div className="mt-4 flex flex-wrap gap-2" aria-label="Quick repayment scenarios">
+                <button
+                  type="button"
+                  onClick={() => setRepaymentChange(-maxReductionForFrequency)}
+                  className="rounded-full bg-white/15 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-white/25"
+                >
+                  Drop to minimum
+                </button>
+                {[0, 10, 25, 50, 100].map((amount) => (
+                  <button
+                    key={amount}
+                    type="button"
+                    onClick={() => setRepaymentChange(amount)}
+                    className="rounded-full bg-white/15 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-white/25"
+                  >
+                    {amount === 0 ? 'Current' : `+$${amount}`}
+                  </button>
+                ))}
+              </div>
+
+              <p id="repayment-change-help" className="mt-5 text-sm leading-relaxed text-indigo-100">
+                You can reduce repayments down to the estimated minimum, or increase them to test a
+                faster payoff. The calculator will not let the scenario go below{' '}
+                <strong>{formatCurrency(minimumPaymentForFrequency)} per {frequency}</strong>.
+              </p>
+            </div>
+
+            <div className="p-6 sm:p-8">
+              <div className="grid gap-4">
+                <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/60">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Scenario repayment
+                  </p>
+                  <p className="mt-1 text-3xl font-bold tabular-nums text-slate-950 dark:text-white">
+                    {formatCurrency(projectedPaymentForFrequency)}
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Current: {formatCurrency(weeklyToSelectedFrequency(weeklyScheduled, frequency))} per {frequency}
+                  </p>
+                </div>
+
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-4 dark:border-emerald-900 dark:bg-emerald-950/40">
+                    <p className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                      Cash kept vs current
+                    </p>
+                    <p className="mt-1 text-xl font-bold tabular-nums text-emerald-950 dark:text-white">
+                      {formatCurrency(Math.max(0, -repaymentChange))}
+                    </p>
+                    <p className="mt-1 text-xs text-emerald-800/80 dark:text-emerald-300/80">
+                      per {frequency}
+                    </p>
+                  </div>
+                  <div className="rounded-2xl border border-indigo-200 bg-indigo-50 p-4 dark:border-indigo-900 dark:bg-indigo-950/40">
+                    <p className="text-xs font-medium text-indigo-800 dark:text-indigo-300">
+                      Extra paid vs current
+                    </p>
+                    <p className="mt-1 text-xl font-bold tabular-nums text-indigo-950 dark:text-white">
+                      {formatCurrency(Math.max(0, repaymentChange))}
+                    </p>
+                    <p className="mt-1 text-xs text-indigo-800/80 dark:text-indigo-300/80">
+                      per {frequency}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-white p-4 dark:border-slate-700 dark:bg-slate-900">
+                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                    Projected result
+                  </p>
+                  <p className="mt-1 text-lg font-bold text-slate-950 dark:text-white">
+                    {withExtra.debtFreeDate
+                      ? debtFreeCountdown(projectionStartDate, withExtra.debtFreeDate)
+                      : 'Beyond simulation window'}
+                  </p>
+                  {scheduledOnly.debtFreeDate && withExtra.debtFreeDate && (
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      {withExtra.debtFreeDate.getTime() <= scheduledOnly.debtFreeDate.getTime()
+                        ? `${formatDuration(withExtra.debtFreeDate, scheduledOnly.debtFreeDate)} sooner`
+                        : `${formatDuration(scheduledOnly.debtFreeDate, withExtra.debtFreeDate)} later`}
+                    </p>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
 
         <section
           id="dashboard"
@@ -423,74 +660,94 @@ export default function App() {
               </p>
             </div>
             <div className="rounded-xl border border-indigo-100 bg-gradient-to-br from-indigo-50/80 to-white p-5 dark:border-indigo-900/40 dark:from-indigo-950/30 dark:to-slate-900/30">
-              <h3 className="font-semibold text-indigo-950 dark:text-indigo-100">With extra repayments</h3>
+              <h3 className="font-semibold text-indigo-950 dark:text-indigo-100">Your repayment scenario</h3>
               <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-indigo-100/80">
-                Same calibrated starting point, plus the <strong className="text-indigo-950 dark:text-white">extra per week</strong> (or fortnight / month) you set below.
+                Same calibrated starting point, then applies your repayment change: more money to pay faster, or less money to keep more cash in hand.
               </p>
             </div>
           </div>
         </section>
 
         <section
-          id="extra"
-          className="mb-8 scroll-mt-28 overflow-hidden rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-white shadow-md shadow-indigo-500/10 dark:border-indigo-800 dark:from-indigo-950/40 dark:via-slate-900 dark:to-slate-900"
+          id="minimum"
+          className="mb-8 scroll-mt-28 rounded-2xl border border-emerald-200 bg-gradient-to-br from-emerald-50 via-white to-white p-6 shadow-sm dark:border-emerald-900/60 dark:from-emerald-950/30 dark:via-slate-900 dark:to-slate-900"
         >
-          <div className="border-b border-indigo-100/80 bg-indigo-600/5 px-6 py-4 dark:border-indigo-900/50 dark:bg-indigo-950/20">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-lg shadow-indigo-600/30">
-                <Calculator className="h-6 w-6" aria-hidden />
-              </span>
-              <div>
-                <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Optional extra repayment</h2>
-                <p className="text-sm text-slate-600 dark:text-slate-400">
-                  How much <strong className="font-medium text-slate-800 dark:text-slate-200">more</strong> than the NZHL-matched current projection would you pay each{' '}
-                  {frequency === 'weekly' ? 'week' : frequency === 'fortnightly' ? 'fortnight' : 'month'}? Start at $0 to match NZHL.
-                </p>
-              </div>
+          <div className="mb-5 flex items-start gap-3">
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-emerald-600 text-white shadow-lg shadow-emerald-600/25">
+              <Wallet className="h-6 w-6" aria-hidden />
+            </span>
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
+                What if we only paid the minimums?
+              </h2>
+              <p className="mt-1 max-w-2xl text-sm leading-relaxed text-slate-600 dark:text-slate-400">
+                This estimates the lowest required payments from the figures visible in your screenshots.
+                The two fixed loans show minimum payments of $418 and $260; the other accounts use their
+                current listed weekly payments unless you edit them below.
+              </p>
             </div>
           </div>
-          <div className="space-y-4 px-6 py-6">
-            <label className="block">
-              <span className={labelClass}>Extra payment ({frequency})</span>
-              <div className="relative">
-                <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-sm font-medium text-slate-400">
-                  $
-                </span>
-                <input
-                  type="number"
-                  step={10}
-                  min={0}
-                  value={extraPayment || ''}
-                  placeholder="0"
-                  onChange={(e) => setExtraPayment(Number(e.target.value) || 0)}
-                  className={`${inputBase} pl-8 text-lg font-semibold tabular-nums`}
-                  aria-describedby="weekly-equiv"
-                />
-              </div>
-            </label>
-            <div className="flex flex-wrap gap-2" aria-label="Quick extra repayment buttons">
-              {[10, 25, 50, 100].map((amount) => (
-                <button
-                  key={amount}
-                  type="button"
-                  onClick={() => setExtraPayment(amount)}
-                  className="rounded-full border border-indigo-200 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 shadow-sm transition hover:bg-indigo-50 dark:border-indigo-800 dark:bg-slate-900 dark:text-indigo-300 dark:hover:bg-indigo-950/50"
-                >
-                  Try +${amount}
-                </button>
-              ))}
+
+          <div className="grid gap-4 md:grid-cols-3">
+            <div className="rounded-xl border border-emerald-100 bg-white/80 p-4 dark:border-emerald-900/50 dark:bg-slate-900/60">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Current weekly payments
+              </p>
+              <p className="mt-2 text-2xl font-bold tabular-nums text-slate-900 dark:text-white">
+                {formatCurrency(weeklyScheduled)}
+              </p>
             </div>
-            <p id="weekly-equiv" className="text-sm text-slate-600 dark:text-slate-400">
-              Visible weekly equivalent (accounts + your extra):{' '}
-              <strong className="tabular-nums text-slate-900 dark:text-white">{formatCurrency(weeklyWithExtra)}</strong>
-              {extraPayment === 0 && (
-                <span className="text-slate-500"> — same as your listed payments ({formatCurrency(weeklyScheduled)})</span>
-              )}
-            </p>
-            <p className="rounded-xl bg-indigo-100/70 px-4 py-3 text-sm text-indigo-950 dark:bg-indigo-950/50 dark:text-indigo-100">
-              Calibration: to make the simplified calculator match NZHL’s current projection, it applies an internal equivalent of{' '}
-              <strong>{formatCurrency(calibrationTopUp)} per {frequency}</strong>. Your extra payment is added on top of that.
-            </p>
+            <div className="rounded-xl border border-emerald-100 bg-white/80 p-4 dark:border-emerald-900/50 dark:bg-slate-900/60">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Estimated minimum weekly payments
+              </p>
+              <p className="mt-2 text-2xl font-bold tabular-nums text-emerald-900 dark:text-emerald-100">
+                {formatCurrency(weeklyMinimum)}
+              </p>
+            </div>
+            <div className="rounded-xl border border-emerald-200 bg-emerald-100/70 p-4 dark:border-emerald-800 dark:bg-emerald-950/50">
+              <p className="text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                Extra cash in hand
+              </p>
+              <p className="mt-2 text-2xl font-bold tabular-nums text-emerald-950 dark:text-white">
+                {formatCurrency(weeklyCashFreed)}/week
+              </p>
+              <p className="mt-1 text-xs text-emerald-800 dark:text-emerald-300">
+                Approx {formatCurrency(monthlyCashFreed)}/month
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-5 rounded-xl bg-white/70 p-4 text-sm text-slate-700 dark:bg-slate-900/60 dark:text-slate-300">
+            {minimumOnly.debtFreeDate && scheduledOnly.debtFreeDate ? (
+              <>
+                Paying minimums projects a debt-free date of{' '}
+                <strong className="text-slate-950 dark:text-white">
+                  {minimumOnly.debtFreeDate.toLocaleDateString(undefined, {
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric',
+                  })}
+                </strong>
+                {minimumDaysLater !== null && minimumDaysLater > 0 ? (
+                  <>
+                    , about{' '}
+                    <strong className="text-slate-950 dark:text-white">
+                      {formatDuration(scheduledOnly.debtFreeDate, minimumOnly.debtFreeDate)}
+                    </strong>{' '}
+                    later than the NZHL-matched current projection.
+                  </>
+                ) : (
+                  <> — roughly the same timing as the NZHL-matched current projection.</>
+                )}
+              </>
+            ) : (
+              <>Minimum payments do not fully repay within the current simulation window.</>
+            )}
+            <span className="mt-2 block text-xs text-slate-500 dark:text-slate-500">
+              Approximate extra interest versus current projection:{' '}
+              {formatCurrency(Math.max(0, minimumInterestDelta))}.
+            </span>
           </div>
         </section>
 
@@ -631,20 +888,21 @@ export default function App() {
               <div>
                 <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Your loan accounts</h2>
                 <p className="mt-1 max-w-2xl text-sm text-slate-600 dark:text-slate-400">
-                  From your screenshots. “Money owed” can be negative (credit / offset). “Fixed until” ends the fixed rate; leave blank if already floating. “After fixed” is the rate once fixed ends.
+                  From your screenshots. “Current payment” is what you are paying now. “Minimum payment” is the lower required amount shown by NZHL where visible, and can be edited.
                 </p>
               </div>
             </div>
           </div>
 
           <div className="hidden overflow-x-auto md:block">
-            <table className="w-full min-w-[720px] border-collapse text-left text-sm">
+            <table className="w-full min-w-[860px] border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-700">
                   <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Account</th>
                   <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Money owed</th>
                   <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Rate %</th>
-                  <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Payment</th>
+                  <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Current payment</th>
+                  <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Minimum payment</th>
                   <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">Fixed until</th>
                   <th className="pb-3 pr-3 font-semibold text-slate-700 dark:text-slate-300">After fixed %</th>
                   <th className="pb-3 font-semibold text-slate-700 dark:text-slate-300">
@@ -686,6 +944,16 @@ export default function App() {
                         type="number"
                         value={t.payment || ''}
                         onChange={(e) => updateAccount(t.id, { payment: Number(e.target.value) || 0 })}
+                        className={`${inputBase} max-w-[7rem] tabular-nums`}
+                      />
+                    </td>
+                    <td className="py-3 pr-3">
+                      <input
+                        type="number"
+                        value={t.minimumPayment ?? t.payment}
+                        onChange={(e) =>
+                          updateAccount(t.id, { minimumPayment: Number(e.target.value) || 0 })
+                        }
                         className={`${inputBase} max-w-[7rem] tabular-nums`}
                       />
                     </td>
@@ -778,11 +1046,22 @@ export default function App() {
                     />
                   </label>
                   <label className="block">
-                    <span className={labelClass}>Payment</span>
+                    <span className={labelClass}>Current payment</span>
                     <input
                       type="number"
                       value={t.payment || ''}
                       onChange={(e) => updateAccount(t.id, { payment: Number(e.target.value) || 0 })}
+                      className={`${inputBase} tabular-nums`}
+                    />
+                  </label>
+                  <label className="block">
+                    <span className={labelClass}>Minimum payment</span>
+                    <input
+                      type="number"
+                      value={t.minimumPayment ?? t.payment}
+                      onChange={(e) =>
+                        updateAccount(t.id, { minimumPayment: Number(e.target.value) || 0 })
+                      }
                       className={`${inputBase} tabular-nums`}
                     />
                   </label>
@@ -820,7 +1099,7 @@ export default function App() {
           </div>
         </section>
 
-        <section id="results" className="mb-8 scroll-mt-28 grid gap-4 lg:grid-cols-2">
+        <section id="results" className="mb-8 scroll-mt-28 grid gap-4 lg:grid-cols-3">
           <article className="flex flex-col rounded-2xl border border-slate-200/80 bg-white p-6 shadow-sm dark:border-slate-700 dark:bg-slate-900/50">
             <div className="mb-4 flex items-center gap-2">
               <Flag className="h-5 w-5 text-slate-500" aria-hidden />
@@ -851,12 +1130,46 @@ export default function App() {
             </p>
           </article>
 
+          <article className="flex flex-col rounded-2xl border border-emerald-200 bg-emerald-50/70 p-6 shadow-sm dark:border-emerald-900/60 dark:bg-emerald-950/30">
+            <div className="mb-4 flex items-center gap-2">
+              <Wallet className="h-5 w-5 text-emerald-700 dark:text-emerald-300" aria-hidden />
+              <h3 className="text-sm font-semibold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+                Minimum payments
+              </h3>
+            </div>
+            <p className="text-2xl font-bold tabular-nums text-emerald-950 dark:text-white">
+              {minimumOnly.debtFreeDate
+                ? minimumOnly.debtFreeDate.toLocaleDateString(undefined, {
+                    weekday: 'short',
+                    year: 'numeric',
+                    month: 'short',
+                    day: 'numeric',
+                  })
+                : 'Not within simulated period'}
+            </p>
+            <p className="mt-2 text-sm text-emerald-900/80 dark:text-emerald-200/80">
+              {minimumOnly.debtFreeDate
+                ? debtFreeCountdown(projectionStartDate, minimumOnly.debtFreeDate)
+                : 'Try increasing the years in Advanced'}
+            </p>
+            <p className="mt-4 text-sm text-emerald-900/80 dark:text-emerald-200/80">
+              Cash kept: <span className="font-semibold">{formatCurrency(weeklyCashFreed)}/week</span>
+            </p>
+            {minimumOnly.debtFreeDate && scheduledOnly.debtFreeDate && minimumDaysLater !== null && (
+              <p className="mt-3 text-sm text-emerald-900 dark:text-emerald-200">
+                {minimumDaysLater > 0
+                  ? `About ${formatDuration(scheduledOnly.debtFreeDate, minimumOnly.debtFreeDate)} later`
+                  : 'Roughly the same payoff timing'}
+              </p>
+            )}
+          </article>
+
           <article className="relative flex flex-col overflow-hidden rounded-2xl border-2 border-indigo-200 bg-gradient-to-br from-indigo-50 to-white p-6 shadow-md shadow-indigo-500/10 dark:border-indigo-800 dark:from-indigo-950/50 dark:to-slate-900">
             <div className="absolute right-4 top-4 h-16 w-16 rounded-full bg-indigo-500/10 blur-2xl" aria-hidden />
             <div className="relative mb-4 flex items-center gap-2">
               <Sparkles className="h-5 w-5 text-indigo-600 dark:text-indigo-400" aria-hidden />
               <h3 className="text-sm font-semibold uppercase tracking-wide text-indigo-800 dark:text-indigo-300">
-                With extra repayments
+                Your scenario
               </h3>
             </div>
             <p className="relative text-2xl font-bold tabular-nums text-indigo-950 dark:text-white">
@@ -898,7 +1211,9 @@ export default function App() {
           </article>
         </section>
 
-        {(withExtra.warnings.length > 0 || scheduledOnly.warnings.length > 0) && (
+        {(withExtra.warnings.length > 0 ||
+          scheduledOnly.warnings.length > 0 ||
+          minimumOnly.warnings.length > 0) && (
           <section
             className="mb-8 rounded-2xl border border-amber-200 bg-amber-50/80 p-6 dark:border-amber-900/50 dark:bg-amber-950/30"
             aria-live="polite"
@@ -908,9 +1223,11 @@ export default function App() {
               <h2 className="font-semibold">Heads-up</h2>
             </div>
             <ul className="list-inside list-disc space-y-2 text-sm text-amber-950/90 dark:text-amber-100/90">
-              {[...new Set([...scheduledOnly.warnings, ...withExtra.warnings])].map((w) => (
-                <li key={w}>{w}</li>
-              ))}
+              {[...new Set([...scheduledOnly.warnings, ...minimumOnly.warnings, ...withExtra.warnings])].map(
+                (w) => (
+                  <li key={w}>{w}</li>
+                ),
+              )}
             </ul>
           </section>
         )}
@@ -924,7 +1241,7 @@ export default function App() {
             <div>
               <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Payoff impact</h2>
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                A clearer view of how much sooner and how far ahead the extra repayment puts you.
+                A clearer view of the timing and cash-flow impact of your selected repayment change.
               </p>
             </div>
           </div>
@@ -972,7 +1289,7 @@ export default function App() {
 
               <div>
                 <div className="mb-2 flex items-center justify-between gap-3 text-xs font-medium text-indigo-800 dark:text-indigo-200">
-                  <span>With extra repayments</span>
+                  <span>Your scenario</span>
                   <span>
                     {withExtra.debtFreeDate
                       ? debtFreeCountdown(projectionStartDate, withExtra.debtFreeDate)
@@ -984,6 +1301,25 @@ export default function App() {
                     className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-400"
                     style={{
                       width: `${Math.max(5, ((extraPayoffDays ?? maxPayoffDays) / maxPayoffDays) * 100)}%`,
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-2 flex items-center justify-between gap-3 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+                  <span>Minimum payments</span>
+                  <span>
+                    {minimumOnly.debtFreeDate
+                      ? debtFreeCountdown(projectionStartDate, minimumOnly.debtFreeDate)
+                      : 'Beyond horizon'}
+                  </span>
+                </div>
+                <div className="h-4 overflow-hidden rounded-full bg-emerald-100 dark:bg-emerald-950/70">
+                  <div
+                    className="h-full rounded-full bg-emerald-500"
+                    style={{
+                      width: `${Math.max(5, ((minimumPayoffDays ?? maxPayoffDays) / maxPayoffDays) * 100)}%`,
                     }}
                   />
                 </div>
